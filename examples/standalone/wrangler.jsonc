@@ -1,0 +1,37 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "ntfy-deschutesheights",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-15",
+  "routes": [
+    {
+      "pattern": "ntfy.example.com/*",
+      "zone_name": "example.com"
+    }
+  ],
+  // Optional: enable instant iOS App Store app wakeups via ntfy.sh poll-request relay
+  // "vars": {
+  //   "NTFY_BASE_URL": "https://ntfy.example.com",
+  //   "NTFY_UPSTREAM_BASE_URL": "https://ntfy.sh"
+  // },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "NTFY_TOPIC",
+        "class_name": "NtfyTopic"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["NtfyTopic"]
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  }
+}
