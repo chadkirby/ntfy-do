@@ -100,6 +100,39 @@ describe("protocol unit tests", () => {
     expect(() => parseSince("bogus", false)).toThrow(NtfyHttpError);
   });
 
+  it("ignores the RFC 9218 Priority request header that clients add on their own", () => {
+    const url = new URL("https://ntfy.example.com/alerts/json?poll=1&since=all");
+    for (const value of ["u=3, i", "u=3,i", "u=0", "u=1, 2"]) {
+      expect(parseFilters(url, new Headers({ Priority: value }))).toEqual({});
+    }
+    // A real ntfy priority in the same header still filters,
+    expect(parseFilters(url, new Headers({ Priority: "high" }))).toEqual({
+      priorities: [4],
+    });
+    // and an RFC 9218 value falls through to X-Priority or the query string.
+    expect(
+      parseFilters(url, new Headers({ Priority: "u=3, i", "X-Priority": "5" }))
+    ).toEqual({ priorities: [5] });
+    expect(
+      parseFilters(
+        new URL("https://ntfy.example.com/alerts/json?poll=1&priority=2"),
+        new Headers({ Priority: "u=3, i" })
+      )
+    ).toEqual({ priorities: [2] });
+  });
+
+  it("publishes with the default priority when the Priority header is an RFC 9218 hint", async () => {
+    const parsed = await parsePublishRequest(
+      new Request("https://ntfy.example.com/alerts", {
+        method: "POST",
+        headers: { Priority: "u=3, i" },
+        body: "hello",
+      }),
+      "alerts"
+    );
+    expect(parsed.message.priority).toBeUndefined();
+  });
+
   it("parses and evaluates query filters", () => {
     const url = new URL(
       "https://ntfy.example.com/alerts/ws?title=deploy&priority=4,5&tags=prod,web"
