@@ -14,6 +14,11 @@ const TOPIC_REGEX = /^[-_A-Za-z0-9]{1,64}$/;
 const MESSAGE_ID_REGEX = /^[A-Za-z0-9]{12}$/;
 const SEQUENCE_ID_REGEX = /^[-_A-Za-z0-9]{1,64}$/;
 const HTTP_URL_REGEX = /^https?:\/\/.+/i;
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8", {
+  fatal: false,
+  ignoreBOM: false,
+});
 
 export const DEFAULT_TOPIC_CONFIG: Required<NtfyTopicConfig> = {
   cacheDurationSec: 12 * 60 * 60, // 12 hours
@@ -140,6 +145,28 @@ export function parseDurationSec(raw: string): number | null {
   return Math.round(total);
 }
 
+// Numeric values below 1e9 are treated as relative seconds (programmatic RPC);
+// larger numbers and digit-only strings are Unix timestamps in seconds.
+function resolveDelayTargetSec(
+  raw: string | number,
+  nowSec: number
+): number | null {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) return null;
+    return raw < 1_000_000_000 ? nowSec + Math.round(raw) : Math.round(raw);
+  }
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    return Number.parseInt(trimmed, 10);
+  }
+  const dur = parseDurationSec(trimmed);
+  if (dur !== null) {
+    return nowSec + dur;
+  }
+  const parsedDate = Date.parse(trimmed);
+  return Number.isNaN(parsedDate) ? null : Math.floor(parsedDate / 1000);
+}
+
 /**
  * Parses a Delay / At / In value into a future Unix timestamp in seconds.
  */
@@ -150,32 +177,7 @@ export function parseDelay(
   maxDelaySec = DEFAULT_TOPIC_CONFIG.maxDelaySec
 ): number {
   const nowSec = Math.floor(nowMs / 1000);
-  let targetSec: number | null = null;
-
-  if (typeof raw === "number") {
-    if (!Number.isFinite(raw)) {
-      throw new NtfyHttpError(400, 40004, "invalid delay value");
-    }
-    // Treat small numbers as relative seconds? No: in ntfy numeric values are Unix timestamps
-    // unless passed as "<n>s". However, for programmatic RPC numbers, if < 1_000_000_000 treat as relative seconds,
-    // otherwise Unix seconds. Wait: for strings, purely digits are Unix seconds in ntfy.
-    targetSec = raw < 1_000_000_000 ? nowSec + Math.round(raw) : Math.round(raw);
-  } else {
-    const trimmed = raw.trim();
-    if (/^\d+$/.test(trimmed)) {
-      targetSec = Number.parseInt(trimmed, 10);
-    } else {
-      const dur = parseDurationSec(trimmed);
-      if (dur !== null) {
-        targetSec = nowSec + dur;
-      } else {
-        const parsedDate = Date.parse(trimmed);
-        if (!Number.isNaN(parsedDate)) {
-          targetSec = Math.floor(parsedDate / 1000);
-        }
-      }
-    }
-  }
+  const targetSec = resolveDelayTargetSec(raw, nowSec);
 
   if (targetSec === null || !Number.isFinite(targetSec)) {
     throw new NtfyHttpError(400, 40004, `cannot parse delay: ${raw}`);
@@ -227,10 +229,7 @@ export function parseSince(
   throw new NtfyHttpError(400, 40008, `invalid since parameter: ${raw}`);
 }
 
-/**
- * Reads a parameter from query params or headers (ntfy checks query params and headers).
- */
-export function readParam(
+function readParam(
   url: URL,
   headers: Headers,
   ...names: string[]
@@ -255,6 +254,48 @@ export function parseBoolParam(
   if (lower === "1" || lower === "true" || lower === "yes") return true;
   if (lower === "0" || lower === "false" || lower === "no") return false;
   return defaultValue;
+}
+
+export function parsePollParam(url: URL): boolean {
+  const raw =
+    url.searchParams.get("poll") ??
+    url.searchParams.get("po") ??
+    url.searchParams.get("x-poll") ??
+    undefined;
+  return parseBoolParam(raw, false);
+}
+
+export interface SubscribeParams {
+  poll: boolean;
+  scheduled: boolean;
+  since: SinceMarker;
+  filters: NtfyFilters;
+}
+
+/**
+ * Parses subscription query and header parameters (poll, scheduled, since, filters).
+ */
+export function parseSubscribeParams(
+  url: URL,
+  headers: Headers
+): SubscribeParams {
+  const poll = parsePollParam(url);
+  const scheduled = parseBoolParam(
+    url.searchParams.get("scheduled") ??
+      url.searchParams.get("sched") ??
+      url.searchParams.get("x-scheduled") ??
+      undefined,
+    false
+  );
+  const sinceRaw =
+    url.searchParams.get("since") ??
+    url.searchParams.get("si") ??
+    url.searchParams.get("x-since") ??
+    headers.get("x-since") ??
+    headers.get("since");
+  const since = parseSince(sinceRaw, poll);
+  const filters = parseFilters(url, headers);
+  return { poll, scheduled, since, filters };
 }
 
 /**
@@ -330,13 +371,15 @@ export function matchesFilters(msg: NtfyMessage, filters?: NtfyFilters): boolean
   return true;
 }
 
-function normalizeActions(
-  rawActions: Array<Record<string, unknown>>
-): NtfyAction[] {
+function normalizeActions(rawActions: readonly unknown[]): NtfyAction[] {
   if (rawActions.length > 3) {
     throw new NtfyHttpError(400, 40014, "at most 3 actions are allowed");
   }
-  return rawActions.map((item) => {
+  return rawActions.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new NtfyHttpError(400, 40014, "each action must be an object");
+    }
+    const item = entry as Record<string, unknown>;
     const actionType = String(item.action ?? "")
       .trim()
       .toLowerCase();
@@ -403,18 +446,17 @@ function parseSimpleActions(raw: string): NtfyAction[] {
         } else {
           obj[key] = val;
         }
-      } else {
-        if (positionalIndex === 0) obj.action = token;
-        else if (positionalIndex === 1) obj.label = token;
-        else if (positionalIndex === 2) {
-          if (String(obj.action ?? "").toLowerCase() === "copy") {
-            obj.value = token;
-          } else {
-            obj.url = token;
-          }
-        }
-        positionalIndex++;
+        continue;
       }
+
+      if (positionalIndex === 0) obj.action = token;
+      else if (positionalIndex === 1) obj.label = token;
+      else if (positionalIndex === 2) {
+        const key =
+          String(obj.action ?? "").toLowerCase() === "copy" ? "value" : "url";
+        obj[key] = token;
+      }
+      positionalIndex++;
     }
 
     if (Object.keys(headers).length > 0) obj.headers = headers;
@@ -441,7 +483,7 @@ export function parseActions(raw: string): NtfyAction[] {
     if (!Array.isArray(parsed)) {
       throw new NtfyHttpError(400, 40014, "actions JSON must be an array");
     }
-    return normalizeActions(parsed as Array<Record<string, unknown>>);
+    return normalizeActions(parsed);
   }
   return parseSimpleActions(trimmed);
 }
@@ -492,7 +534,7 @@ export function buildPublishMessage(
     input.message !== undefined && input.message !== ""
       ? input.message
       : "triggered";
-  const byteLen = new TextEncoder().encode(bodyText).byteLength;
+  const byteLen = textEncoder.encode(bodyText).byteLength;
   if (byteLen > merged.maxMessageBytes) {
     throw new NtfyHttpError(
       413,
@@ -521,11 +563,7 @@ export function buildPublishMessage(
     ...(input.click ? { click: validateHttpUrl(input.click, "click") } : {}),
     ...(input.icon ? { icon: validateHttpUrl(input.icon, "icon") } : {}),
     ...(input.actions && input.actions.length > 0
-      ? {
-          actions: normalizeActions(
-            input.actions as unknown as Array<Record<string, unknown>>
-          ),
-        }
+      ? { actions: normalizeActions(input.actions) }
       : {}),
     ...(input.markdown ? { content_type: "text/markdown" } : {}),
     ...(input.sequence_id ? { sequence_id: input.sequence_id } : {}),
@@ -565,9 +603,10 @@ export async function parsePublishRequest(
   request: Request,
   topicFromPath: string | null,
   config?: NtfyTopicConfig,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  parsedUrl?: URL
 ): Promise<ParsedPublish> {
-  const url = new URL(request.url);
+  const url = parsedUrl ?? new URL(request.url);
   const headers = request.headers;
   const merged = { ...DEFAULT_TOPIC_CONFIG, ...config };
 
@@ -631,8 +670,12 @@ export async function parsePublishRequest(
 
   let bodyText = "";
   if (request.method !== "GET" && request.method !== "HEAD" && request.body) {
-    bodyText = await readBodyWithLimit(request, merged.maxMessageBytes);
-    bodyText = bodyText.trim();
+    try {
+      bodyText = (await readBodyWithLimit(request, merged.maxMessageBytes)).trim();
+    } catch (err) {
+      if (err instanceof NtfyHttpError) throw err;
+      throw new NtfyHttpError(400, 40009, "failed to read request body");
+    }
   }
 
   const msgParam = readParam(url, headers, "x-message", "message", "m");
@@ -711,22 +754,33 @@ async function readBodyWithLimit(
   const chunks: Uint8Array[] = [];
   let total = 0;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel();
-        throw new NtfyHttpError(
-          413,
-          41301,
-          `request body exceeds limit of ${maxBytes} bytes`
-        );
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore stream cancellation failures on overflow
+          }
+          throw new NtfyHttpError(
+            413,
+            41301,
+            `request body exceeds limit of ${maxBytes} bytes`
+          );
+        }
+        chunks.push(value);
       }
-      chunks.push(value);
     }
+  } finally {
+    reader.releaseLock();
   }
+
+  if (chunks.length === 0) return "";
+  if (chunks.length === 1) return textDecoder.decode(chunks[0]);
 
   const combined = new Uint8Array(total);
   let offset = 0;
@@ -734,7 +788,5 @@ async function readBodyWithLimit(
     combined.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(
-    combined
-  );
+  return textDecoder.decode(combined);
 }

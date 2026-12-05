@@ -1,9 +1,3 @@
-export const DEFAULT_CORS_HEADERS: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, PUT, POST, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "*",
-};
-
 export function corsHeaders(origin = "*"): Record<string, string> {
   return {
     "Access-Control-Allow-Origin": origin,
@@ -38,17 +32,11 @@ export class NtfyHttpError extends Error {
   }
 
   toResponse(corsOrigin = "*"): Response {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json; charset=utf-8",
-      ...corsHeaders(corsOrigin),
-    };
-    if (this.status === 401) {
-      headers["WWW-Authenticate"] = 'Basic realm="ntfy-do"';
-    }
-    return new Response(JSON.stringify(this.toJSON()) + "\n", {
-      status: this.status,
-      headers,
-    });
+    const extraHeaders =
+      this.status === 401
+        ? { "WWW-Authenticate": 'Basic realm="ntfy-do"' }
+        : undefined;
+    return jsonResponse(this.toJSON(), this.status, corsOrigin, extraHeaders);
   }
 }
 

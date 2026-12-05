@@ -122,7 +122,7 @@ export interface NtfyTopicConfig {
  * Configuration for upstream poll-request wakeups (required for official iOS App Store app instant push).
  */
 export interface NtfyUpstreamConfig {
-  /** Public base URL of this ntfy-do instance, e.g. "https://ntfy.deschutesheights.org" */
+  /** Public base URL of this ntfy-do instance, e.g. "https://ntfy.example.com" */
   baseUrl: string;
   /** Upstream ntfy server for iOS poll-request wakeups, e.g. "https://ntfy.sh" */
   upstreamBaseUrl: string;

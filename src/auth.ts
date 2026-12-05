@@ -8,6 +8,14 @@ import type {
 } from "./types.js";
 
 const encoder = new TextEncoder();
+const utf8FatalDecoder = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: false,
+});
+
+function sha256(value: string): Promise<ArrayBuffer> {
+  return crypto.subtle.digest("SHA-256", encoder.encode(value));
+}
 
 function decodeBase64Flexible(input: string): string | null {
   try {
@@ -20,9 +28,7 @@ function decodeBase64Flexible(input: string): string | null {
     for (let i = 0; i < binary.length; i++) {
       bytes[i] = binary.charCodeAt(i);
     }
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(
-      bytes
-    );
+    return utf8FatalDecoder.decode(bytes);
   } catch {
     return null;
   }
@@ -31,18 +37,23 @@ function decodeBase64Flexible(input: string): string | null {
 /**
  * Extracts Bearer or Basic credentials from the Authorization header or ?auth= / ?authorization= query param.
  */
-export function parseCredentials(request: Request): NtfyCredentials {
-  const url = new URL(request.url);
+export function parseCredentials(
+  request: Request,
+  parsedUrl?: URL
+): NtfyCredentials {
   let headerValue = request.headers.get("Authorization")?.trim() ?? "";
 
-  const authQuery =
-    url.searchParams.get("authorization") ?? url.searchParams.get("auth");
-  if (authQuery && authQuery.trim() !== "") {
-    const decoded = decodeBase64Flexible(authQuery);
-    if (!decoded) {
-      return { type: "none" };
+  if (parsedUrl || request.url.includes("?")) {
+    const url = parsedUrl ?? new URL(request.url);
+    const authQuery =
+      url.searchParams.get("authorization") ?? url.searchParams.get("auth");
+    if (authQuery && authQuery.trim() !== "") {
+      const decoded = decodeBase64Flexible(authQuery);
+      if (!decoded) {
+        return { type: "none" };
+      }
+      headerValue = decoded.trim();
     }
-    headerValue = decoded.trim();
   }
 
   if (!headerValue) {
@@ -84,10 +95,7 @@ export async function timingSafeEqualString(
   a: string,
   b: string
 ): Promise<boolean> {
-  const [hashA, hashB] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(a)),
-    crypto.subtle.digest("SHA-256", encoder.encode(b)),
-  ]);
+  const [hashA, hashB] = await Promise.all([sha256(a), sha256(b)]);
   return crypto.subtle.timingSafeEqual(hashA, hashB);
 }
 
@@ -124,20 +132,59 @@ function accessAllows(
   return false;
 }
 
-function matchTopicPattern(pattern: string, topic: string): boolean {
-  if (pattern === "*") return true;
-  if (!pattern.includes("*")) return pattern === topic;
+type TopicMatcher = (topic: string) => boolean;
+
+function compileTopicMatcher(pattern: string): TopicMatcher {
+  if (pattern === "*") return () => true;
+  if (!pattern.includes("*")) return (topic) => pattern === topic;
   const escaped = pattern
     .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
     .replaceAll("*", ".*");
-  return new RegExp(`^${escaped}$`).test(topic);
+  const regex = new RegExp(`^${escaped}$`);
+  return (topic) => regex.test(topic);
 }
 
-function topicsAllowed(patterns: string[] | undefined, topics: string[]): boolean {
+function compileTopicMatchers(
+  patterns: string[] | undefined
+): TopicMatcher[] {
   const effective = patterns && patterns.length > 0 ? patterns : ["*"];
-  return topics.every((topic) =>
-    effective.some((pattern) => matchTopicPattern(pattern, topic))
-  );
+  return effective.map(compileTopicMatcher);
+}
+
+function topicsAllowed(matchers: TopicMatcher[], topics: string[]): boolean {
+  return topics.every((topic) => matchers.some((match) => match(topic)));
+}
+
+interface CompiledRuleBase {
+  access: AccessLevel;
+  topicMatchers: TopicMatcher[];
+  identity: string;
+}
+
+function authorizeMatchedRule(
+  rule: CompiledRuleBase | null,
+  permission: NtfyPermission,
+  topics: string[]
+): NtfyAuthResult {
+  if (!rule) {
+    return { allowed: false, status: 401, error: "invalid credentials" };
+  }
+  if (
+    !accessAllows(rule.access, permission) ||
+    !topicsAllowed(rule.topicMatchers, topics)
+  ) {
+    return { allowed: false, status: 403, error: "forbidden" };
+  }
+  return { allowed: true, identity: rule.identity };
+}
+
+interface CompiledTokenRule extends CompiledRuleBase {
+  digest: ArrayBuffer;
+}
+
+interface CompiledUserRule extends CompiledRuleBase {
+  userDigest: ArrayBuffer;
+  passDigest: ArrayBuffer;
 }
 
 /**
@@ -146,9 +193,50 @@ function topicsAllowed(patterns: string[] | undefined, topics: string[]): boolea
 export function createStaticAuth<Env extends NtfyEnv = NtfyEnv>(
   options: StaticAuthOptions
 ): NtfyAuthorizeFn<Env> {
-  const tokens = options.tokens ?? [];
-  const users = options.users ?? [];
+  const tokenRules = options.tokens ?? [];
+  const userRules = options.users ?? [];
   const defaultAccess: DefaultAccessLevel = options.defaultAccess ?? "deny";
+
+  let compiledRulesPromise: Promise<{
+    tokens: CompiledTokenRule[];
+    users: CompiledUserRule[];
+  }> | null = null;
+
+  const getCompiledRules = () => {
+    if (!compiledRulesPromise) {
+      compiledRulesPromise = Promise.all([
+        Promise.all(
+          tokenRules.map(async (rule) => ({
+            digest: await sha256(rule.token),
+            access: rule.access ?? ("read-write" as AccessLevel),
+            topicMatchers: compileTopicMatchers(rule.topics),
+            identity: rule.label ?? "token",
+          }))
+        ),
+        Promise.all(
+          userRules.map(async (rule) => {
+            const [userDigest, passDigest] = await Promise.all([
+              sha256(rule.username),
+              sha256(rule.password),
+            ]);
+            return {
+              userDigest,
+              passDigest,
+              access: rule.access ?? ("read-write" as AccessLevel),
+              topicMatchers: compileTopicMatchers(rule.topics),
+              identity: rule.username,
+            };
+          })
+        ),
+      ])
+        .then(([tokens, users]) => ({ tokens, users }))
+        .catch((err) => {
+          compiledRulesPromise = null;
+          throw err;
+        });
+    }
+    return compiledRulesPromise;
+  };
 
   return async (ctx: NtfyAuthContext<Env>): Promise<NtfyAuthResult> => {
     const { credentials, permission, topics } = ctx;
@@ -160,41 +248,37 @@ export function createStaticAuth<Env extends NtfyEnv = NtfyEnv>(
       return { allowed: false, status: 401, error: "unauthorized" };
     }
 
+    const { tokens, users } = await getCompiledRules();
+
     if (credentials.type === "bearer") {
-      let matched: StaticTokenRule | null = null;
+      const incomingDigest = await sha256(credentials.token);
+      let matched: CompiledRuleBase | null = null;
       for (const rule of tokens) {
-        if (await timingSafeEqualString(credentials.token, rule.token)) {
+        if (crypto.subtle.timingSafeEqual(incomingDigest, rule.digest)) {
           matched = rule;
         }
       }
-      if (!matched) {
-        return { allowed: false, status: 401, error: "invalid credentials" };
-      }
-      const level = matched.access ?? "read-write";
-      if (!accessAllows(level, permission) || !topicsAllowed(matched.topics, topics)) {
-        return { allowed: false, status: 403, error: "forbidden" };
-      }
-      return { allowed: true, identity: matched.label ?? "token" };
+      return authorizeMatchedRule(matched, permission, topics);
     }
 
-    // Basic username/password
-    let matchedUser: StaticUserRule | null = null;
+    const [incomingUser, incomingPass] = await Promise.all([
+      sha256(credentials.username),
+      sha256(credentials.password),
+    ]);
+    let matchedUser: CompiledRuleBase | null = null;
     for (const rule of users) {
-      const [userOk, passOk] = await Promise.all([
-        timingSafeEqualString(credentials.username, rule.username),
-        timingSafeEqualString(credentials.password, rule.password),
-      ]);
+      const userOk = crypto.subtle.timingSafeEqual(
+        incomingUser,
+        rule.userDigest
+      );
+      const passOk = crypto.subtle.timingSafeEqual(
+        incomingPass,
+        rule.passDigest
+      );
       if (userOk && passOk) {
         matchedUser = rule;
       }
     }
-    if (!matchedUser) {
-      return { allowed: false, status: 401, error: "invalid credentials" };
-    }
-    const level = matchedUser.access ?? "read-write";
-    if (!accessAllows(level, permission) || !topicsAllowed(matchedUser.topics, topics)) {
-      return { allowed: false, status: 403, error: "forbidden" };
-    }
-    return { allowed: true, identity: matchedUser.username };
+    return authorizeMatchedRule(matchedUser, permission, topics);
   };
 }

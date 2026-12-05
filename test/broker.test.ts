@@ -120,6 +120,17 @@ async function readNdjson(resp: Response): Promise<NtfyMessage[]> {
     .map((l) => JSON.parse(l) as NtfyMessage);
 }
 
+async function callHandler(
+  handler: ReturnType<typeof createNtfyHandler>,
+  url: string,
+  init?: RequestInit
+): Promise<Response> {
+  const ctx = createExecutionContext();
+  const res = await handler(new Request(url, init), env, ctx);
+  await waitOnExecutionContext(ctx);
+  return res;
+}
+
 describe("ntfy-do broker integration tests", () => {
   it("handles health check and CORS preflight", async () => {
     const health = await SELF.fetch("https://ntfy.example.com/v1/health");
@@ -213,7 +224,7 @@ describe("ntfy-do broker integration tests", () => {
   });
 
   it("streams live messages over WebSocket with filters and replays via ?since=", async () => {
-    // Seed 3 messages first
+    // Seed 2 messages first
     const r1 = await SELF.fetch("https://ntfy.example.com/ws-topic", {
       method: "POST",
       headers: { Title: "Deploy", Priority: "3", Tags: "ci" },
@@ -407,22 +418,38 @@ describe("ntfy-do broker integration tests", () => {
       }),
     });
 
-    const call = async (url: string, init?: RequestInit) => {
-      const ctx = createExecutionContext();
-      const res = await handler(new Request(url, init), env, ctx);
-      await waitOnExecutionContext(ctx);
-      return res;
-    };
+    // Unauthenticated rejected with 401 + WWW-Authenticate header
+    const unauthRes = await callHandler(
+      handler,
+      "https://ntfy.example.com/hoa-alerts/auth"
+    );
+    expect(unauthRes.status).toBe(401);
+    expect(unauthRes.headers.get("WWW-Authenticate")).toBe(
+      'Basic realm="ntfy-do"'
+    );
 
-    // Unauthenticated rejected with 401
-    expect(
-      (await call("https://ntfy.example.com/hoa-alerts/auth")).status
-    ).toBe(401);
+    // Invalid Bearer token and wrong Basic password rejected with 401
+    const badBearerRes = await callHandler(
+      handler,
+      "https://ntfy.example.com/hoa-alerts/auth",
+      { headers: { Authorization: "Bearer invalid-token" } }
+    );
+    expect(badBearerRes.status).toBe(401);
+    expect(badBearerRes.headers.get("WWW-Authenticate")).toBe(
+      'Basic realm="ntfy-do"'
+    );
+
+    const badPassRes = await callHandler(
+      handler,
+      "https://ntfy.example.com/hoa-alerts/auth",
+      { headers: { Authorization: `Basic ${btoa("bob:wrong")}` } }
+    );
+    expect(badPassRes.status).toBe(401);
 
     // write-only token can publish to hoa-alerts, cannot read hoa-alerts, cannot publish to other-topic
     expect(
       (
-        await call("https://ntfy.example.com/hoa-alerts", {
+        await callHandler(handler, "https://ntfy.example.com/hoa-alerts", {
           method: "POST",
           headers: { Authorization: "Bearer write-secret" },
           body: "hello",
@@ -432,7 +459,7 @@ describe("ntfy-do broker integration tests", () => {
 
     expect(
       (
-        await call("https://ntfy.example.com/other-topic", {
+        await callHandler(handler, "https://ntfy.example.com/other-topic", {
           method: "POST",
           headers: { Authorization: "Bearer write-secret" },
           body: "hello",
@@ -442,7 +469,7 @@ describe("ntfy-do broker integration tests", () => {
 
     expect(
       (
-        await call("https://ntfy.example.com/hoa-alerts/auth", {
+        await callHandler(handler, "https://ntfy.example.com/hoa-alerts/auth", {
           headers: { Authorization: "Bearer write-secret" },
         })
       ).status
@@ -451,7 +478,7 @@ describe("ntfy-do broker integration tests", () => {
     // read-only token works on /auth and Basic :token
     expect(
       (
-        await call("https://ntfy.example.com/hoa-alerts/auth", {
+        await callHandler(handler, "https://ntfy.example.com/hoa-alerts/auth", {
           headers: { Authorization: `Basic ${btoa(":read-secret")}` },
         })
       ).status
@@ -462,7 +489,8 @@ describe("ntfy-do broker integration tests", () => {
       .replaceAll("+", "-")
       .replaceAll("/", "_")
       .replace(/=+$/, "");
-    const wsRes = await call(
+    const wsRes = await callHandler(
+      handler,
       `https://ntfy.example.com/hoa-alerts/ws?poll=1&auth=${authParam}`,
       { headers: { Upgrade: "websocket" } }
     );
@@ -475,9 +503,13 @@ describe("ntfy-do broker integration tests", () => {
     // Basic username/password
     expect(
       (
-        await call("https://ntfy.example.com/any-topic/json?poll=1", {
-          headers: { Authorization: `Basic ${btoa("bob:pw")}` },
-        })
+        await callHandler(
+          handler,
+          "https://ntfy.example.com/any-topic/json?poll=1",
+          {
+            headers: { Authorization: `Basic ${btoa("bob:pw")}` },
+          }
+        )
       ).status
     ).toBe(200);
 
@@ -494,30 +526,26 @@ describe("ntfy-do broker integration tests", () => {
         return { allowed: false, status: 403, error: "custom denied" };
       },
     });
-    const ctx1 = createExecutionContext();
-    const customOk = await customHandler(
-      new Request("https://ntfy.example.com/custom-only", {
+    const customOk = await callHandler(
+      customHandler,
+      "https://ntfy.example.com/custom-only",
+      {
         method: "POST",
         headers: { "X-Custom-Key": "magic" },
         body: "ok",
-      }),
-      env,
-      ctx1
+      }
     );
-    await waitOnExecutionContext(ctx1);
     expect(customOk.status).toBe(200);
 
-    const ctx2 = createExecutionContext();
-    const customDenied = await customHandler(
-      new Request("https://ntfy.example.com/other", {
+    const customDenied = await callHandler(
+      customHandler,
+      "https://ntfy.example.com/other",
+      {
         method: "POST",
         headers: { "X-Custom-Key": "magic" },
         body: "nope",
-      }),
-      env,
-      ctx2
+      }
     );
-    await waitOnExecutionContext(ctx2);
     expect(customDenied.status).toBe(403);
   });
 
@@ -551,7 +579,7 @@ describe("ntfy-do broker integration tests", () => {
 
   it("supports iOS NSE ?poll=1&id= and ?poll=1&since= queries and upstream poll-request relay", async () => {
     const expectedHash = await computeTopicHash(
-      "https://ntfy.deschutesheights.org",
+      "https://ntfy.example.com",
       "ios-alerts"
     );
     const upstreamUrl = `https://ntfy.sh/${expectedHash}`;
@@ -586,25 +614,22 @@ describe("ntfy-do broker integration tests", () => {
     try {
       const handler = createNtfyHandler({
         upstream: {
-          baseUrl: "https://ntfy.deschutesheights.org",
+          baseUrl: "https://ntfy.example.com",
           upstreamBaseUrl: "https://ntfy.sh",
           upstreamAccessToken: "tk_up",
         },
       });
 
-      const call = async (url: string, init?: RequestInit) => {
-        const ctx = createExecutionContext();
-        const res = await handler(new Request(url, init), env, ctx);
-        await waitOnExecutionContext(ctx);
-        return res;
-      };
-
       // 1. Immediate publish fires upstream poll request
-      const pub1Res = await call("https://ntfy.deschutesheights.org/ios-alerts", {
-        method: "POST",
-        headers: { Title: "Gate Open" },
-        body: "First alert",
-      });
+      const pub1Res = await callHandler(
+        handler,
+        "https://ntfy.example.com/ios-alerts",
+        {
+          method: "POST",
+          headers: { Title: "Gate Open" },
+          body: "First alert",
+        }
+      );
       expect(pub1Res.status).toBe(200);
       const m1 = (await pub1Res.json()) as NtfyMessage;
 
@@ -622,25 +647,75 @@ describe("ntfy-do broker integration tests", () => {
       });
 
       // Publish a second immediate message and test iOS NSE ?poll=1&id=<m1.id> and ?poll=1&since=<m1.id>
-      const pub2Res = await call("https://ntfy.deschutesheights.org/ios-alerts", {
-        method: "POST",
-        body: "Second alert",
-      });
+      const pub2Res = await callHandler(
+        handler,
+        "https://ntfy.example.com/ios-alerts",
+        {
+          method: "POST",
+          body: "Second alert",
+        }
+      );
       const m2 = (await pub2Res.json()) as NtfyMessage;
       await vi.waitFor(() => {
         expect(captured).toHaveLength(2);
       });
 
-      const pollByIdRes = await call(
-        `https://ntfy.deschutesheights.org/ios-alerts/json?poll=1&id=${m1.id}`
+      const pollByIdRes = await callHandler(
+        handler,
+        `https://ntfy.example.com/ios-alerts/json?poll=1&id=${m1.id}`
       );
       expect(pollByIdRes.status).toBe(200);
       expect((await readNdjson(pollByIdRes)).map((m) => m.id)).toEqual([
         m1.id,
       ]);
 
-      const pollSinceRes = await call(
-        `https://ntfy.deschutesheights.org/ios-alerts/json?poll=1&since=${m1.id}`
+      // SQLite id= pushdown combined with since=time, since=<id>, fallback unknown ID, and since=latest
+      const pollIdSinceTime = await callHandler(
+        handler,
+        `https://ntfy.example.com/ios-alerts/json?poll=1&id=${m2.id}&since=10m`
+      );
+      expect(pollIdSinceTime.status).toBe(200);
+      expect((await readNdjson(pollIdSinceTime)).map((m) => m.id)).toEqual([
+        m2.id,
+      ]);
+
+      const pollIdSinceEarlier = await callHandler(
+        handler,
+        `https://ntfy.example.com/ios-alerts/json?poll=1&id=${m2.id}&since=${m1.id}`
+      );
+      expect(pollIdSinceEarlier.status).toBe(200);
+      expect((await readNdjson(pollIdSinceEarlier)).map((m) => m.id)).toEqual([
+        m2.id,
+      ]);
+
+      const pollIdSinceUnknown = await callHandler(
+        handler,
+        `https://ntfy.example.com/ios-alerts/json?poll=1&id=${m1.id}&since=UnknownId123`
+      );
+      expect(pollIdSinceUnknown.status).toBe(200);
+      expect((await readNdjson(pollIdSinceUnknown)).map((m) => m.id)).toEqual([
+        m1.id,
+      ]);
+
+      const pollLatestMismatch = await callHandler(
+        handler,
+        `https://ntfy.example.com/ios-alerts/json?poll=1&id=${m1.id}&since=latest`
+      );
+      expect(pollLatestMismatch.status).toBe(200);
+      expect(await readNdjson(pollLatestMismatch)).toHaveLength(0);
+
+      const pollLatestMatch = await callHandler(
+        handler,
+        `https://ntfy.example.com/ios-alerts/json?poll=1&id=${m2.id}&since=latest`
+      );
+      expect(pollLatestMatch.status).toBe(200);
+      expect((await readNdjson(pollLatestMatch)).map((m) => m.id)).toEqual([
+        m2.id,
+      ]);
+
+      const pollSinceRes = await callHandler(
+        handler,
+        `https://ntfy.example.com/ios-alerts/json?poll=1&since=${m1.id}`
       );
       expect(pollSinceRes.status).toBe(200);
       expect((await readNdjson(pollSinceRes)).map((m) => m.id)).toEqual([
@@ -648,8 +723,9 @@ describe("ntfy-do broker integration tests", () => {
       ]);
 
       // 2. Delayed publish does NOT fire upstream until alarm runs
-      const delayedRes = await call(
-        "https://ntfy.deschutesheights.org/ios-alerts",
+      const delayedRes = await callHandler(
+        handler,
+        "https://ntfy.example.com/ios-alerts",
         {
           method: "POST",
           headers: { Delay: "30s" },
@@ -678,5 +754,28 @@ describe("ntfy-do broker integration tests", () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it("delivers Cache: no messages to live WebSockets without persisting to SQLite", async () => {
+    const live = await connectWs("/nocache-topic/ws");
+    await live.waitForCount(1); // open
+
+    const res = await SELF.fetch("https://ntfy.example.com/nocache-topic", {
+      method: "POST",
+      headers: { Cache: "no" },
+      body: "ephemeral-msg",
+    });
+    expect(res.status).toBe(200);
+
+    const received = await live.waitForCount(2);
+    expect(received[1]).toMatchObject({
+      event: "message",
+      message: "ephemeral-msg",
+    });
+
+    const polled = await SELF.fetch(
+      "https://ntfy.example.com/nocache-topic/json?poll=1"
+    );
+    expect(await readNdjson(polled)).toHaveLength(0);
   });
 });

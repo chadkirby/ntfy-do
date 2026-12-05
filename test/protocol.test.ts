@@ -178,6 +178,23 @@ describe("protocol unit tests", () => {
       label: "Copy Code",
       value: "123456",
     });
+
+    const simpleCopy = parseActions("copy, Copy Code, 123456");
+    expect(simpleCopy).toHaveLength(1);
+    expect(simpleCopy[0]).toMatchObject({
+      action: "copy",
+      label: "Copy Code",
+      value: "123456",
+    });
+
+    expect(() => parseActions("[null]")).toThrow(NtfyHttpError);
+    expect(() => parseActions("[[]]")).toThrow(NtfyHttpError);
+    expect(() => parseActions('["view"]')).toThrow(NtfyHttpError);
+    expect(() =>
+      parseActions(
+        "view, A, https://a.com; view, B, https://b.com; view, C, https://c.com; view, D, https://d.com"
+      )
+    ).toThrow(NtfyHttpError);
   });
 
   it("parses POST /<topic>, POST / JSON, GET /<topic>/publish, and enforces limits", async () => {
@@ -292,8 +309,9 @@ describe("protocol unit tests", () => {
   it("enforces createStaticAuth rules and topic wildcards", async () => {
     const auth = createStaticAuth({
       tokens: [
-        { token: "pub-tok", topics: ["hoa-*"], access: "write-only" },
+        { token: "pub-tok", topics: ["hoa-*"], access: "write-only", label: "hoa-pub" },
         { token: "sub-tok", topics: ["hoa-alerts"], access: "read-only" },
+        { token: "open-tok" },
       ],
       users: [{ username: "admin", password: "pw", topics: ["*"] }],
       defaultAccess: "deny",
@@ -310,6 +328,45 @@ describe("protocol unit tests", () => {
     });
     expect(unauth).toEqual({ allowed: false, status: 401, error: "unauthorized" });
 
+    const wrongToken = await auth({
+      request: new Request("https://ntfy.example.com/hoa-alerts"),
+      topics: ["hoa-alerts"],
+      permission: "write",
+      credentials: { type: "bearer", token: "bogus-tok" },
+      env: dummyEnv,
+    });
+    expect(wrongToken).toEqual({
+      allowed: false,
+      status: 401,
+      error: "invalid credentials",
+    });
+
+    const unknownUser = await auth({
+      request: new Request("https://ntfy.example.com/hoa-alerts"),
+      topics: ["hoa-alerts"],
+      permission: "read",
+      credentials: { type: "basic", username: "nobody", password: "pw" },
+      env: dummyEnv,
+    });
+    expect(unknownUser).toEqual({
+      allowed: false,
+      status: 401,
+      error: "invalid credentials",
+    });
+
+    const wrongPassword = await auth({
+      request: new Request("https://ntfy.example.com/hoa-alerts"),
+      topics: ["hoa-alerts"],
+      permission: "read",
+      credentials: { type: "basic", username: "admin", password: "wrong" },
+      env: dummyEnv,
+    });
+    expect(wrongPassword).toEqual({
+      allowed: false,
+      status: 401,
+      error: "invalid credentials",
+    });
+
     const pubAllowed = await auth({
       request: new Request("https://ntfy.example.com/hoa-alerts"),
       topics: ["hoa-alerts"],
@@ -317,7 +374,16 @@ describe("protocol unit tests", () => {
       credentials: { type: "bearer", token: "pub-tok" },
       env: dummyEnv,
     });
-    expect(pubAllowed.allowed).toBe(true);
+    expect(pubAllowed).toEqual({ allowed: true, identity: "hoa-pub" });
+
+    const defaultLabelAllowed = await auth({
+      request: new Request("https://ntfy.example.com/any-topic"),
+      topics: ["any-topic"],
+      permission: "read",
+      credentials: { type: "bearer", token: "open-tok" },
+      env: dummyEnv,
+    });
+    expect(defaultLabelAllowed).toEqual({ allowed: true, identity: "token" });
 
     const pubWrongTopic = await auth({
       request: new Request("https://ntfy.example.com/other"),
@@ -349,11 +415,11 @@ describe("protocol unit tests", () => {
 
   it("computes SHA-256 topic hashes and resolves upstream config", async () => {
     const hashA = await computeTopicHash(
-      "https://ntfy.deschutesheights.org",
+      "https://ntfy.example.com",
       "mytopic"
     );
     const hashB = await computeTopicHash(
-      "https://ntfy.deschutesheights.org/",
+      "https://ntfy.example.com/",
       "mytopic"
     );
     expect(hashA).toMatch(/^[0-9a-f]{64}$/);
@@ -361,7 +427,7 @@ describe("protocol unit tests", () => {
 
     const rawDigest = await crypto.subtle.digest(
       "SHA-256",
-      new TextEncoder().encode("https://ntfy.deschutesheights.org/mytopic")
+      new TextEncoder().encode("https://ntfy.example.com/mytopic")
     );
     const expectedHex = [...new Uint8Array(rawDigest)]
       .map((b) => b.toString(16).padStart(2, "0"))
@@ -371,12 +437,12 @@ describe("protocol unit tests", () => {
     expect(resolveUpstreamConfig(undefined, {} as NtfyEnv)).toBeUndefined();
     expect(
       resolveUpstreamConfig(undefined, {
-        NTFY_BASE_URL: "https://ntfy.deschutesheights.org/",
+        NTFY_BASE_URL: "https://ntfy.example.com/",
         NTFY_UPSTREAM_BASE_URL: "https://ntfy.sh/",
         NTFY_UPSTREAM_ACCESS_TOKEN: "tk_env",
       } as NtfyEnv)
     ).toEqual({
-      baseUrl: "https://ntfy.deschutesheights.org",
+      baseUrl: "https://ntfy.example.com",
       upstreamBaseUrl: "https://ntfy.sh",
       upstreamAccessToken: "tk_env",
     });
@@ -416,7 +482,7 @@ describe("protocol unit tests", () => {
     await forwardPollRequest(
       msg,
       {
-        baseUrl: "https://ntfy.deschutesheights.org",
+        baseUrl: "https://ntfy.example.com",
         upstreamBaseUrl: "https://ntfy.sh",
         upstreamAccessToken: "tk_secret",
       },
@@ -424,7 +490,7 @@ describe("protocol unit tests", () => {
     );
 
     const expectedHash = await computeTopicHash(
-      "https://ntfy.deschutesheights.org",
+      "https://ntfy.example.com",
       "mytopic"
     );
     expect(calls).toHaveLength(1);
@@ -445,7 +511,7 @@ describe("protocol unit tests", () => {
         forwardPollRequest(
           msg,
           {
-            baseUrl: "https://ntfy.deschutesheights.org",
+            baseUrl: "https://ntfy.example.com",
             upstreamBaseUrl: "https://ntfy.sh",
           },
           rateLimitedFetch as unknown as typeof fetch
@@ -459,7 +525,7 @@ describe("protocol unit tests", () => {
         forwardPollRequest(
           msg,
           {
-            baseUrl: "https://ntfy.deschutesheights.org",
+            baseUrl: "https://ntfy.example.com",
             upstreamBaseUrl: "https://ntfy.sh",
           },
           brokenFetch as unknown as typeof fetch

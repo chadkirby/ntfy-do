@@ -3,9 +3,7 @@ import {
   DEFAULT_TOPIC_CONFIG,
   generateMessageId,
   matchesFilters,
-  parseBoolParam,
-  parseFilters,
-  parseSince,
+  parseSubscribeParams,
 } from "./protocol.js";
 import type {
   NtfyEnv,
@@ -32,31 +30,40 @@ interface MessageRow {
 }
 
 export class NtfyTopic extends DurableObject<NtfyEnv> {
+  private readonly attachments = new WeakMap<
+    WebSocket,
+    SocketAttachment | null
+  >();
+
   constructor(ctx: DurableObjectState, env: NtfyEnv) {
     super(ctx, env);
     this.ctx.blockConcurrencyWhile(async () => {
-      this.ctx.storage.sql.exec(`
-        CREATE TABLE IF NOT EXISTS messages (
-          seq INTEGER PRIMARY KEY AUTOINCREMENT,
-          id TEXT NOT NULL UNIQUE,
-          time INTEGER NOT NULL,
-          expires INTEGER NOT NULL,
-          published INTEGER NOT NULL DEFAULT 1,
-          payload TEXT NOT NULL,
-          upstream_json TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_messages_published_time
-          ON messages (published, time, seq);
-        CREATE INDEX IF NOT EXISTS idx_messages_expires
-          ON messages (expires);
-      `);
-      const columns = this.ctx.storage.sql
-        .exec<{ name: string }>("PRAGMA table_info(messages)")
-        .toArray();
-      if (!columns.some((col) => col.name === "upstream_json")) {
-        this.ctx.storage.sql.exec(
-          "ALTER TABLE messages ADD COLUMN upstream_json TEXT"
-        );
+      const schemaVersion = await this.ctx.storage.get<number>("schema_version");
+      if ((schemaVersion ?? 0) < 1) {
+        this.ctx.storage.sql.exec(`
+          CREATE TABLE IF NOT EXISTS messages (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            time INTEGER NOT NULL,
+            expires INTEGER NOT NULL,
+            published INTEGER NOT NULL DEFAULT 1,
+            payload TEXT NOT NULL,
+            upstream_json TEXT
+          );
+          CREATE INDEX IF NOT EXISTS idx_messages_published_time
+            ON messages (published, time, seq);
+          CREATE INDEX IF NOT EXISTS idx_messages_expires
+            ON messages (expires);
+        `);
+        const columns = this.ctx.storage.sql
+          .exec<{ name: string }>("PRAGMA table_info(messages)")
+          .toArray();
+        if (!columns.some((col) => col.name === "upstream_json")) {
+          this.ctx.storage.sql.exec(
+            "ALTER TABLE messages ADD COLUMN upstream_json TEXT"
+          );
+        }
+        await this.ctx.storage.put("schema_version", 1);
       }
     });
     this.ctx.setWebSocketAutoResponse(
@@ -76,8 +83,9 @@ export class NtfyTopic extends DurableObject<NtfyEnv> {
 
     const expires =
       msg.expires ?? msg.time + DEFAULT_TOPIC_CONFIG.cacheDurationSec;
-    const payload = JSON.stringify(msg);
     const upstream = resolveUpstreamConfig(opts.upstream, this.env);
+    const payload =
+      opts.delayed || opts.cache ? JSON.stringify(msg) : undefined;
 
     if (opts.delayed) {
       this.ctx.storage.sql.exec(
@@ -85,10 +93,18 @@ export class NtfyTopic extends DurableObject<NtfyEnv> {
         msg.id,
         msg.time,
         expires,
-        payload,
+        payload!,
         upstream ? JSON.stringify(upstream) : null
       );
-      await this.scheduleNextAlarm();
+      try {
+        await this.scheduleNextAlarm();
+      } catch (err) {
+        this.ctx.storage.sql.exec(
+          "DELETE FROM messages WHERE id = ? AND published = 0",
+          msg.id
+        );
+        throw err;
+      }
       return msg;
     }
 
@@ -98,11 +114,11 @@ export class NtfyTopic extends DurableObject<NtfyEnv> {
         msg.id,
         msg.time,
         expires,
-        payload
+        payload!
       );
     }
 
-    this.broadcast(msg);
+    this.broadcast(msg, payload);
     if (opts.cache && upstream) {
       this.ctx.waitUntil(forwardPollRequest(msg, upstream));
     }
@@ -118,7 +134,12 @@ export class NtfyTopic extends DurableObject<NtfyEnv> {
     filters?: NtfyFilters;
   }): Promise<NtfyMessage[]> {
     const nowSec = Math.floor(Date.now() / 1000);
-    const messages = this.queryMessages(opts.since, opts.scheduled, nowSec);
+    const messages = this.queryMessages(
+      opts.since,
+      opts.scheduled,
+      nowSec,
+      opts.filters?.id
+    );
     if (!opts.filters) return messages;
     return messages.filter((m) => matchesFilters(m, opts.filters));
   }
@@ -134,29 +155,18 @@ export class NtfyTopic extends DurableObject<NtfyEnv> {
     const url = new URL(request.url);
     const segments = url.pathname.split("/").filter(Boolean);
     const topic = segments[0] ?? "";
+    const { poll, scheduled, since, filters } = parseSubscribeParams(
+      url,
+      request.headers
+    );
 
-    const poll = parseBoolParam(
-      url.searchParams.get("poll") ??
-        url.searchParams.get("po") ??
-        url.searchParams.get("x-poll") ??
-        undefined,
-      false
-    );
-    const scheduled = parseBoolParam(
-      url.searchParams.get("scheduled") ??
-        url.searchParams.get("sched") ??
-        url.searchParams.get("x-scheduled") ??
-        undefined,
-      false
-    );
-    const sinceRaw =
-      url.searchParams.get("since") ??
-      url.searchParams.get("si") ??
-      url.searchParams.get("x-since") ??
-      request.headers.get("x-since") ??
-      request.headers.get("since");
-    const since = parseSince(sinceRaw, poll);
-    const filters = parseFilters(url, request.headers);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const backlog = this.queryMessages(
+      since,
+      scheduled,
+      nowSec,
+      filters.id
+    ).filter((m) => matchesFilters(m, filters));
 
     const pair = new WebSocketPair();
     const client = pair[0];
@@ -165,28 +175,31 @@ export class NtfyTopic extends DurableObject<NtfyEnv> {
     this.ctx.acceptWebSocket(server);
     const attachment: SocketAttachment = { topic, filters };
     server.serializeAttachment(attachment);
+    this.attachments.set(server, attachment);
 
-    const nowSec = Math.floor(Date.now() / 1000);
-    const backlog = this.queryMessages(since, scheduled, nowSec).filter((m) =>
-      matchesFilters(m, filters)
-    );
-
-    if (poll) {
+    try {
+      if (!poll) {
+        const openMsg: NtfyMessage = {
+          id: generateMessageId(),
+          time: nowSec,
+          event: "open",
+          topic,
+        };
+        server.send(JSON.stringify(openMsg));
+      }
       for (const msg of backlog) {
         server.send(JSON.stringify(msg));
       }
-      server.close(1000, "poll complete");
-    } else {
-      const openMsg: NtfyMessage = {
-        id: generateMessageId(),
-        time: nowSec,
-        event: "open",
-        topic,
-      };
-      server.send(JSON.stringify(openMsg));
-      for (const msg of backlog) {
-        server.send(JSON.stringify(msg));
+      if (poll) {
+        server.close(1000, "poll complete");
       }
+    } catch (err) {
+      try {
+        server.close(1011, "initialization failed");
+      } catch {
+        // Ignore already-closed sockets
+      }
+      throw err;
     }
 
     return new Response(null, { status: 101, webSocket: client });
@@ -225,42 +238,51 @@ export class NtfyTopic extends DurableObject<NtfyEnv> {
    */
   override async alarm(): Promise<void> {
     const nowSec = Math.floor(Date.now() / 1000);
-    const minRow = this.ctx.storage.sql
-      .exec<{ min_time: number | null }>(
-        "SELECT MIN(time) AS min_time FROM messages WHERE published = 0"
-      )
-      .one();
-
-    if (minRow.min_time !== null) {
-      const cutoffSec = Math.max(nowSec, minRow.min_time);
-      const dueRows = this.ctx.storage.sql
-        .exec<Pick<MessageRow, "seq" | "payload" | "upstream_json">>(
-          "SELECT seq, payload, upstream_json FROM messages WHERE published = 0 AND time <= ? ORDER BY time ASC, seq ASC",
-          cutoffSec
+    try {
+      const minRow = this.ctx.storage.sql
+        .exec<{ min_time: number | null }>(
+          "SELECT MIN(time) AS min_time FROM messages WHERE published = 0"
         )
-        .toArray();
+        .one();
 
-      if (dueRows.length > 0) {
-        this.ctx.storage.sql.exec(
-          "UPDATE messages SET published = 1 WHERE published = 0 AND time <= ?",
-          cutoffSec
-        );
-        for (const row of dueRows) {
-          const msg = JSON.parse(row.payload) as NtfyMessage;
-          this.broadcast(msg);
-          const storedUpstream = row.upstream_json
-            ? (JSON.parse(row.upstream_json) as NtfyUpstreamConfig)
-            : undefined;
-          const upstream = resolveUpstreamConfig(storedUpstream, this.env);
-          if (upstream) {
-            this.ctx.waitUntil(forwardPollRequest(msg, upstream));
+      if (minRow.min_time !== null) {
+        const cutoffSec = Math.max(nowSec, minRow.min_time);
+        const dueRows = this.ctx.storage.sql
+          .exec<Pick<MessageRow, "seq" | "payload" | "upstream_json">>(
+            "SELECT seq, payload, upstream_json FROM messages WHERE published = 0 AND time <= ? ORDER BY time ASC, seq ASC",
+            cutoffSec
+          )
+          .toArray();
+
+        if (dueRows.length > 0) {
+          this.ctx.storage.sql.exec(
+            "UPDATE messages SET published = 1 WHERE published = 0 AND time <= ?",
+            cutoffSec
+          );
+          for (const row of dueRows) {
+            try {
+              const msg = JSON.parse(row.payload) as NtfyMessage;
+              this.broadcast(msg, row.payload);
+              const storedUpstream = row.upstream_json
+                ? (JSON.parse(row.upstream_json) as NtfyUpstreamConfig)
+                : undefined;
+              const upstream = resolveUpstreamConfig(storedUpstream, this.env);
+              if (upstream) {
+                this.ctx.waitUntil(forwardPollRequest(msg, upstream));
+              }
+            } catch (err) {
+              console.warn(
+                `Failed to deliver scheduled message seq=${row.seq}:`,
+                err
+              );
+            }
           }
         }
       }
+    } finally {
+      this.pruneExpired(nowSec);
+      await this.scheduleNextAlarm();
     }
-
-    this.pruneExpired(nowSec);
-    await this.scheduleNextAlarm();
   }
 
   private pruneExpired(nowSec: number): void {
@@ -281,10 +303,22 @@ export class NtfyTopic extends DurableObject<NtfyEnv> {
     }
   }
 
-  private broadcast(msg: NtfyMessage): void {
-    const serialized = JSON.stringify(msg);
-    for (const ws of this.ctx.getWebSockets()) {
-      const attachment = ws.deserializeAttachment() as SocketAttachment | null;
+  private getSocketAttachment(ws: WebSocket): SocketAttachment | null {
+    if (this.attachments.has(ws)) {
+      return this.attachments.get(ws) ?? null;
+    }
+    const attachment = ws.deserializeAttachment() as SocketAttachment | null;
+    this.attachments.set(ws, attachment);
+    return attachment;
+  }
+
+  private broadcast(msg: NtfyMessage, preSerialized?: string): void {
+    const sockets = this.ctx.getWebSockets();
+    if (sockets.length === 0) return;
+
+    const serialized = preSerialized ?? JSON.stringify(msg);
+    for (const ws of sockets) {
+      const attachment = this.getSocketAttachment(ws);
       if (!matchesFilters(msg, attachment?.filters)) {
         continue;
       }
@@ -303,13 +337,16 @@ export class NtfyTopic extends DurableObject<NtfyEnv> {
   private queryMessages(
     since: SinceMarker,
     scheduled: boolean,
-    nowSec: number
+    nowSec: number,
+    filterId?: string
   ): NtfyMessage[] {
     if (since.kind === "none") {
       return [];
     }
 
     const publishedClause = scheduled ? "" : " AND published = 1";
+    const idClause = filterId ? " AND id = ?" : "";
+    const idArgs = filterId ? [filterId] : [];
     let rows: Array<Pick<MessageRow, "payload">>;
 
     if (since.kind === "latest") {
@@ -322,16 +359,18 @@ export class NtfyTopic extends DurableObject<NtfyEnv> {
     } else if (since.kind === "all") {
       rows = this.ctx.storage.sql
         .exec<Pick<MessageRow, "payload">>(
-          `SELECT payload FROM messages WHERE expires > ?${publishedClause} ORDER BY time ASC, seq ASC`,
-          nowSec
+          `SELECT payload FROM messages WHERE expires > ?${publishedClause}${idClause} ORDER BY time ASC, seq ASC`,
+          nowSec,
+          ...idArgs
         )
         .toArray();
     } else if (since.kind === "time") {
       rows = this.ctx.storage.sql
         .exec<Pick<MessageRow, "payload">>(
-          `SELECT payload FROM messages WHERE expires > ?${publishedClause} AND time >= ? ORDER BY time ASC, seq ASC`,
+          `SELECT payload FROM messages WHERE expires > ?${publishedClause} AND time >= ?${idClause} ORDER BY time ASC, seq ASC`,
           nowSec,
-          since.unixSec
+          since.unixSec,
+          ...idArgs
         )
         .toArray();
     } else {
@@ -346,17 +385,19 @@ export class NtfyTopic extends DurableObject<NtfyEnv> {
       if (target) {
         rows = this.ctx.storage.sql
           .exec<Pick<MessageRow, "payload">>(
-            `SELECT payload FROM messages WHERE expires > ?${publishedClause} AND seq > ? ORDER BY time ASC, seq ASC`,
+            `SELECT payload FROM messages WHERE expires > ?${publishedClause} AND seq > ?${idClause} ORDER BY time ASC, seq ASC`,
             nowSec,
-            target.seq
+            target.seq,
+            ...idArgs
           )
           .toArray();
       } else {
         // Fallback when marker ID is unknown/expired: replay all cached messages
         rows = this.ctx.storage.sql
           .exec<Pick<MessageRow, "payload">>(
-            `SELECT payload FROM messages WHERE expires > ?${publishedClause} ORDER BY time ASC, seq ASC`,
-            nowSec
+            `SELECT payload FROM messages WHERE expires > ?${publishedClause}${idClause} ORDER BY time ASC, seq ASC`,
+            nowSec,
+            ...idArgs
           )
           .toArray();
       }
