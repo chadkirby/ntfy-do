@@ -229,14 +229,24 @@ export function parseSince(
   throw new NtfyHttpError(400, 40008, `invalid since parameter: ${raw}`);
 }
 
+/**
+ * Matches the HTTP `Priority` request header from RFC 9218 (e.g. `u=3, i`), which
+ * Apple's networking stack, browsers, and Cloudflare add on their own. It is not an
+ * ntfy priority, so it is skipped and the lookup falls through to `x-priority`,
+ * `prio`, `p`, or the query string. Same pattern as the ntfy server.
+ */
+const RFC9218_PRIORITY = /^u=\d,\s*(i|\d)$|^u=\d$/;
+
 function readParam(
   url: URL,
   headers: Headers,
   ...names: string[]
 ): string | undefined {
   for (const name of names) {
-    const h = headers.get(name);
-    if (h !== null && h !== "") return h.trim();
+    const h = headers.get(name)?.trim();
+    if (!h) continue;
+    if (name === "priority" && RFC9218_PRIORITY.test(h)) continue;
+    return h;
   }
   for (const name of names) {
     const q = url.searchParams.get(name);
