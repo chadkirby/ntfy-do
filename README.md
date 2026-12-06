@@ -9,7 +9,7 @@ Serverless [ntfy](https://ntfy.sh)-compatible notification broker built on Cloud
 - **SQLite message cache**: Stores published and scheduled notifications inside the DO's embedded SQLite database (`new_sqlite_classes`), supporting `?since=` (`all`, `none`, `latest`, message ID, Unix timestamp, or duration like `10m`) and query filters (`?id=`, `?message=`, `?title=`, `?priority=`, `?tags=`).
 - **Scheduled delivery (`Delay` / `At` / `In`)**: Persists delayed messages in SQLite (`published = 0`) and wakes the DO at the exact earliest pending timestamp via `ctx.storage.setAlarm()`.
 - **No SSE or HTTP streaming**: `/sse`, `/raw`, and non-poll `/json` return `501 Not Implemented` to avoid holding Worker isolates open. Use `/<topic>/ws` for real-time push or `/<topic>/json?poll=1` for short-lived polling.
-- **Per-project isolation + Service Bindings**: Deploy a lightweight wrapper Worker per project (e.g. `ntfy.deschutesheights.org`, `ntfy.tokahdo.app`), and let your other Workers publish directly over Cloudflare Service Bindings (`env.NTFY.publish(topic, ...)`).
+- **Per-project isolation + Service Bindings**: Deploy a lightweight wrapper Worker per project (e.g. `ntfy.example.com`, `ntfy.another-app.example`), and let your other Workers publish directly over Cloudflare Service Bindings (`env.NTFY.publish(topic, ...)`).
 
 ## Supported Endpoints
 
@@ -31,10 +31,10 @@ Serverless [ntfy](https://ntfy.sh)-compatible notification broker built on Cloud
 ```jsonc
 // wrangler.jsonc
 {
-  "name": "ntfy-deschutesheights",
+  "name": "ntfy-example",
   "main": "src/index.ts",
   "compatibility_date": "2026-08-15",
-  "routes": [{ "pattern": "ntfy.deschutesheights.org/*", "zone_name": "deschutesheights.org" }],
+  "routes": [{ "pattern": "ntfy.example.com/*", "zone_name": "example.com" }],
   "durable_objects": {
     "bindings": [{ "name": "NTFY_TOPIC", "class_name": "NtfyTopic" }]
   },
@@ -83,18 +83,18 @@ Any other Worker in the same Cloudflare account can bind directly to your projec
   "services": [
     {
       "binding": "NTFY",
-      "service": "ntfy-deschutesheights"
+      "service": "ntfy-example"
     }
   ]
 }
 ```
 
 ```ts
-await env.NTFY.publish("board-alerts", {
-  title: "Meeting Reminder",
-  message: "HOA board meeting starts in 15 minutes",
+await env.NTFY.publish("alerts", {
+  title: "Deploy Complete",
+  message: "v1.4.0 rolled out to production",
   priority: "high",
-  tags: ["calendar"],
+  tags: ["rocket"],
 });
 ```
 
@@ -106,7 +106,7 @@ To wake the official iOS App Store `ntfy` app when it is backgrounded (without A
 // wrangler.jsonc
 {
   "vars": {
-    "NTFY_BASE_URL": "https://ntfy.deschutesheights.org",
+    "NTFY_BASE_URL": "https://ntfy.example.com",
     "NTFY_UPSTREAM_BASE_URL": "https://ntfy.sh"
   }
 }
@@ -115,7 +115,7 @@ To wake the official iOS App Store `ntfy` app when it is backgrounded (without A
 Optionally set `NTFY_UPSTREAM_ACCESS_TOKEN` as a Wrangler secret if you need higher rate limits on `ntfy.sh`. When configured:
 
 1. On publish (or when a `Delay` alarm fires), `NtfyTopic` computes `SHA256("<NTFY_BASE_URL>/<topic>")` and sends a zero-payload `POST https://ntfy.sh/<topicHash>` with `X-Poll-ID: <messageId>`. No message content or topic name leaves your Worker.
-2. The iOS app wakes up via `ntfy.sh` push and polls `GET https://ntfy.deschutesheights.org/<topic>/json?poll=1&since=<id>` (or `&id=<id>`) to fetch and display the notification.
+2. The iOS app wakes up via `ntfy.sh` push and polls `GET https://ntfy.example.com/<topic>/json?poll=1&since=<id>` (or `&id=<id>`) to fetch and display the notification.
 
 ## Authentication
 
