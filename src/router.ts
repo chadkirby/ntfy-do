@@ -109,10 +109,11 @@ export function createNtfyHandler<Env extends NtfyEnv = NtfyEnv>(
     env: Env,
     _ctx: ExecutionContext
   ): Promise<Response> => {
+    let pathname = "<invalid-url>";
     try {
       const method = request.method.toUpperCase();
       const url = new URL(request.url);
-      const pathname = url.pathname;
+      pathname = url.pathname;
 
       if (method === "OPTIONS") {
         return new Response(null, {
@@ -230,7 +231,7 @@ export function createNtfyHandler<Env extends NtfyEnv = NtfyEnv>(
       // GET /<topics>/json
       if (method === "GET" && actionSegment === "json") {
         const topics = parseTopicList(topicSegment);
-        if (!parsePollParam(url)) {
+        if (!parsePollParam(url, request.headers)) {
           throw new NtfyHttpError(
             501,
             50102,
@@ -284,11 +285,23 @@ export function createNtfyHandler<Env extends NtfyEnv = NtfyEnv>(
 
       throw new NtfyHttpError(404, 40401, "not found");
     } catch (err) {
+      const status = err instanceof NtfyHttpError ? err.status : 500;
+      const code = err instanceof NtfyHttpError ? err.code : 50000;
+      const message =
+        err instanceof Error ? err.message : "internal server error";
+      console.warn(
+        JSON.stringify({
+          event: "ntfy_http_error",
+          method: request.method,
+          path: pathname,
+          status,
+          code,
+          error: message,
+        })
+      );
       if (err instanceof NtfyHttpError) {
         return err.toResponse(corsOrigin);
       }
-      const message =
-        err instanceof Error ? err.message : "internal server error";
       return new NtfyHttpError(500, 50000, message).toResponse(corsOrigin);
     }
   };

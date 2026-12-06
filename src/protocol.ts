@@ -19,6 +19,112 @@ const textDecoder = new TextDecoder("utf-8", {
   fatal: false,
   ignoreBOM: false,
 });
+const utf8FatalDecoder = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: false,
+});
+
+function stripNul(value: string): string {
+  return value.replaceAll("\0", "");
+}
+
+const ENCODED_WORD_REGEX = /=\?([^?\s]+)\?([BbQq])\?([^?\s]*)\?=/g;
+
+function decodeEncodedWord(
+  charset: string,
+  encoding: string,
+  encodedText: string
+): string | null {
+  const normCharset = charset.trim().toLowerCase();
+  const normEncoding = encoding.trim().toUpperCase();
+
+  let bytes: Uint8Array;
+  if (normEncoding === "B") {
+    try {
+      const binary = atob(encodedText);
+      bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+    } catch {
+      return null;
+    }
+  } else if (normEncoding === "Q") {
+    const out: number[] = [];
+    for (let i = 0; i < encodedText.length; i++) {
+      const ch = encodedText[i]!;
+      if (ch === "_") {
+        out.push(0x20);
+      } else if (ch === "=") {
+        const hex = encodedText.slice(i + 1, i + 3);
+        if (!/^[0-9A-Fa-f]{2}$/.test(hex)) {
+          return null;
+        }
+        out.push(Number.parseInt(hex, 16));
+        i += 2;
+      } else {
+        out.push(encodedText.charCodeAt(i) & 0xff);
+      }
+    }
+    bytes = new Uint8Array(out);
+  } else {
+    return null;
+  }
+
+  if (
+    normCharset === "utf-8" ||
+    normCharset === "utf8" ||
+    normCharset === "us-ascii" ||
+    normCharset === "ascii"
+  ) {
+    try {
+      return utf8FatalDecoder.decode(bytes);
+    } catch {
+      return null;
+    }
+  }
+  if (
+    normCharset === "iso-8859-1" ||
+    normCharset === "latin1" ||
+    normCharset === "latin-1"
+  ) {
+    return Array.from(bytes, (b) => String.fromCharCode(b)).join("");
+  }
+  return null;
+}
+
+/**
+ * Decodes RFC 2047 MIME encoded-words (e.g. `=?utf-8?q?Hello_World?=`),
+ * preserving invalid sequences unchanged and collapsing linear whitespace between adjacent decoded words.
+ */
+export function decodeMimeHeader(value: string): string {
+  if (!value.includes("=?")) return value;
+
+  ENCODED_WORD_REGEX.lastIndex = 0;
+  let result = "";
+  let lastIndex = 0;
+  let lastWasDecoded = false;
+  let match: RegExpExecArray | null;
+
+  while ((match = ENCODED_WORD_REGEX.exec(value)) !== null) {
+    const gap = value.slice(lastIndex, match.index);
+    const decoded = decodeEncodedWord(match[1]!, match[2]!, match[3]!);
+    if (decoded !== null) {
+      if (!(lastWasDecoded && /^[ \t\r\n]+$/.test(gap))) {
+        result += gap;
+      }
+      result += decoded;
+      lastWasDecoded = true;
+    } else {
+      result += gap + match[0];
+      lastWasDecoded = false;
+    }
+    lastIndex = match.index + match[0].length;
+  }
+
+  result += value.slice(lastIndex);
+  return result;
+}
 
 export const DEFAULT_TOPIC_CONFIG: Required<NtfyTopicConfig> = {
   cacheDurationSec: 12 * 60 * 60, // 12 hours
@@ -243,9 +349,11 @@ function readParam(
   ...names: string[]
 ): string | undefined {
   for (const name of names) {
-    const h = headers.get(name)?.trim();
+    const raw = headers.get(name);
+    if (raw === null) continue;
+    const h = decodeMimeHeader(raw).trim();
     if (!h) continue;
-    if (name === "priority" && RFC9218_PRIORITY.test(h)) continue;
+    if (name.toLowerCase() === "priority" && RFC9218_PRIORITY.test(h)) continue;
     return h;
   }
   for (const name of names) {
@@ -266,12 +374,13 @@ export function parseBoolParam(
   return defaultValue;
 }
 
-export function parsePollParam(url: URL): boolean {
-  const raw =
-    url.searchParams.get("poll") ??
-    url.searchParams.get("po") ??
-    url.searchParams.get("x-poll") ??
-    undefined;
+export function parsePollParam(url: URL, headers?: Headers): boolean {
+  const raw = headers
+    ? readParam(url, headers, "x-poll", "poll", "po")
+    : (url.searchParams.get("poll") ??
+        url.searchParams.get("po") ??
+        url.searchParams.get("x-poll") ??
+        undefined);
   return parseBoolParam(raw, false);
 }
 
@@ -289,20 +398,12 @@ export function parseSubscribeParams(
   url: URL,
   headers: Headers
 ): SubscribeParams {
-  const poll = parsePollParam(url);
+  const poll = parsePollParam(url, headers);
   const scheduled = parseBoolParam(
-    url.searchParams.get("scheduled") ??
-      url.searchParams.get("sched") ??
-      url.searchParams.get("x-scheduled") ??
-      undefined,
+    readParam(url, headers, "x-scheduled", "scheduled", "sched"),
     false
   );
-  const sinceRaw =
-    url.searchParams.get("since") ??
-    url.searchParams.get("si") ??
-    url.searchParams.get("x-since") ??
-    headers.get("x-since") ??
-    headers.get("since");
+  const sinceRaw = readParam(url, headers, "x-since", "since", "si");
   const since = parseSince(sinceRaw, poll);
   const filters = parseFilters(url, headers);
   return { poll, scheduled, since, filters };
@@ -540,10 +641,11 @@ export function buildPublishMessage(
     delayed = true;
   }
 
-  const bodyText =
+  const rawBodyText =
     input.message !== undefined && input.message !== ""
-      ? input.message
+      ? stripNul(input.message)
       : "triggered";
+  const bodyText = rawBodyText || "triggered";
   const byteLen = textEncoder.encode(bodyText).byteLength;
   if (byteLen > merged.maxMessageBytes) {
     throw new NtfyHttpError(
@@ -558,20 +660,27 @@ export function buildPublishMessage(
     throw new NtfyHttpError(400, 40015, "invalid sequence_id");
   }
 
+  const cleanTitle = input.title ? stripNul(input.title) : undefined;
+  const cleanTags = input.tags
+    ?.map((t) => stripNul(t))
+    .filter((t) => t.length > 0);
+  const cleanClick = input.click ? stripNul(input.click) : undefined;
+  const cleanIcon = input.icon ? stripNul(input.icon) : undefined;
+
   const msg: NtfyMessage = {
     id,
     time: deliverySec,
     ...(cache ? { expires: deliverySec + merged.cacheDurationSec } : {}),
     event: "message",
     topic,
-    ...(input.title ? { title: input.title } : {}),
+    ...(cleanTitle ? { title: cleanTitle } : {}),
     message: bodyText,
     ...(input.priority !== undefined
       ? { priority: parsePriority(input.priority) }
       : {}),
-    ...(input.tags && input.tags.length > 0 ? { tags: input.tags } : {}),
-    ...(input.click ? { click: validateHttpUrl(input.click, "click") } : {}),
-    ...(input.icon ? { icon: validateHttpUrl(input.icon, "icon") } : {}),
+    ...(cleanTags && cleanTags.length > 0 ? { tags: cleanTags } : {}),
+    ...(cleanClick ? { click: validateHttpUrl(cleanClick, "click") } : {}),
+    ...(cleanIcon ? { icon: validateHttpUrl(cleanIcon, "icon") } : {}),
     ...(input.actions && input.actions.length > 0
       ? { actions: normalizeActions(input.actions) }
       : {}),
@@ -580,9 +689,11 @@ export function buildPublishMessage(
   };
 
   if (input.attach) {
-    const url = validateHttpUrl(input.attach, "attach");
+    const cleanAttach = stripNul(input.attach);
+    const url = validateHttpUrl(cleanAttach, "attach");
+    const cleanFilename = input.filename ? stripNul(input.filename) : undefined;
     const derivedName =
-      input.filename || deriveFilenameFromUrl(url) || "attachment";
+      cleanFilename || deriveFilenameFromUrl(url) || "attachment";
     msg.attachment = { name: derivedName, url };
   }
 

@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   NtfyHttpError,
+  buildPublishMessage,
   computeTopicHash,
   createStaticAuth,
+  decodeMimeHeader,
   forwardPollRequest,
   generateMessageId,
   isValidMessageId,
@@ -567,5 +569,52 @@ describe("protocol unit tests", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it("decodes RFC 2047 MIME headers and strips NUL bytes", async () => {
+    expect(decodeMimeHeader("Plain ASCII")).toBe("Plain ASCII");
+    expect(decodeMimeHeader("=?utf-8?q?Hello_World!?=")).toBe("Hello World!");
+    expect(decodeMimeHeader("=?UTF-8?Q?Caf=C3=A9_Alert?= =?UTF-8?B?IPCfmqg=?=")).toBe(
+      "Café Alert 🚨"
+    );
+    expect(decodeMimeHeader("Prefix =?iso-8859-1?Q?Caf=E9?= Suffix")).toBe(
+      "Prefix Café Suffix"
+    );
+    // Malformed encoded-words stay untouched
+    expect(decodeMimeHeader("=?utf-8?q?bad=ZZ?= ok")).toBe(
+      "=?utf-8?q?bad=ZZ?= ok"
+    );
+    expect(decodeMimeHeader("=?unknown?b?SGk=?=")).toBe("=?unknown?b?SGk=?=");
+
+    // Base64 encoded UTF-8 Title header on publish + NUL byte stripping
+    const b64Utf8 = (s: string) => {
+      const bytes = new TextEncoder().encode(s);
+      let bin = "";
+      for (const b of bytes) bin += String.fromCharCode(b);
+      return btoa(bin);
+    };
+    const parsed = await parsePublishRequest(
+      new Request("https://ntfy.example.com/alerts", {
+        method: "POST",
+        headers: {
+          Title: `=?utf-8?B?${b64Utf8("🚨 Gate Alert")}?=`,
+          Tags: "=?utf-8?q?hoa,alert?=",
+        },
+        body: "Gate\0 opened",
+      }),
+      "alerts"
+    );
+    expect(parsed.message.title).toBe("🚨 Gate Alert");
+    expect(parsed.message.tags).toEqual(["hoa", "alert"]);
+    expect(parsed.message.message).toBe("Gate opened");
+
+    const built = buildPublishMessage("alerts", {
+      title: "Bad\0Title",
+      message: "Hello\0World",
+      tags: ["a\0b", "\0"],
+    });
+    expect(built.message.title).toBe("BadTitle");
+    expect(built.message.message).toBe("HelloWorld");
+    expect(built.message.tags).toEqual(["ab"]);
   });
 });

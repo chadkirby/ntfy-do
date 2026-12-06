@@ -19,6 +19,7 @@ export { NtfyHttpError, corsHeaders, jsonResponse } from "./errors.js";
 export {
   DEFAULT_TOPIC_CONFIG,
   buildPublishMessage,
+  decodeMimeHeader,
   generateMessageId,
   isValidMessageId,
   isValidTopic,

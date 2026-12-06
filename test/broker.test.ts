@@ -778,4 +778,71 @@ describe("ntfy-do broker integration tests", () => {
     );
     expect(await readNdjson(polled)).toHaveLength(0);
   });
+
+  it("supports X-Poll and X-Scheduled headers on /json and /ws", async () => {
+    await SELF.fetch("https://ntfy.example.com/header-poll-topic", {
+      method: "POST",
+      headers: { Delay: "30s" },
+      body: "scheduled-via-header",
+    });
+
+    // X-Poll: 1 without X-Scheduled returns empty
+    const pollNormal = await SELF.fetch(
+      "https://ntfy.example.com/header-poll-topic/json",
+      { headers: { "X-Poll": "1" } }
+    );
+    expect(pollNormal.status).toBe(200);
+    expect(await readNdjson(pollNormal)).toHaveLength(0);
+
+    // X-Poll: 1 + X-Scheduled: 1 returns delayed message
+    const pollSched = await SELF.fetch(
+      "https://ntfy.example.com/header-poll-topic/json",
+      { headers: { "X-Poll": "1", "X-Scheduled": "1" } }
+    );
+    expect(pollSched.status).toBe(200);
+    expect((await readNdjson(pollSched)).map((m) => m.message)).toEqual([
+      "scheduled-via-header",
+    ]);
+
+    // Poll: yes header on WebSocket auto-closes after replay
+    const pollWs = await connectWs("/header-poll-topic/ws", {
+      Poll: "yes",
+      "X-Scheduled": "1",
+    });
+    const closed = await pollWs.waitForClose();
+    expect(closed.code).toBe(1000);
+    expect(pollWs.messages.map((m) => m.message)).toEqual([
+      "scheduled-via-header",
+    ]);
+  });
+
+  it("logs structured 4xx/5xx error details without leaking query or Authorization secrets", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const handler = createNtfyHandler({
+        authorize: createStaticAuth({
+          tokens: [{ token: "super-secret" }],
+        }),
+      });
+      const res = await callHandler(
+        handler,
+        "https://ntfy.example.com/alerts/json?poll=1&auth=secret-query-token",
+        { headers: { Authorization: "Bearer super-secret-header" } }
+      );
+      expect(res.status).toBe(401);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const logged = String(warnSpy.mock.calls[0]?.[0] ?? "");
+      expect(JSON.parse(logged)).toMatchObject({
+        event: "ntfy_http_error",
+        method: "GET",
+        path: "/alerts/json",
+        status: 401,
+        code: 40101,
+      });
+      expect(logged).not.toContain("secret-query-token");
+      expect(logged).not.toContain("super-secret-header");
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });
